@@ -14,22 +14,32 @@ require "cgi"
 require "open3"
 require "time"
 
+# Runs git directly because the git gem's API differs across major versions
+def run_git(repo, *args)
+  out, status = Open3.capture2("git", "-C", repo.dir.to_s, "-c", "core.quotepath=false", *args)
+  [out, status.success?]
+end
+
 def new_git_repo(repo)
-  repo.object('HEAD')
-  return false
-rescue Git::GitExecuteError
-  return true
+  _, ok = run_git(repo, "rev-parse", "--verify", "--quiet", "HEAD")
+  !ok
+end
+
+# Returns counts of porcelain status entries by category
+def git_status_counts(repo)
+  out, _ = run_git(repo, "status", "--porcelain", "--untracked-files=all")
+  lines = out.lines
+  {
+    untracked: lines.count { |l| l.start_with?("??") },
+    deleted: lines.count { |l| l[0, 2].include?("D") },
+    changed: lines.count { |l| l[0, 2] =~ /[MRTU]/ },
+    added: lines.count { |l| l.start_with?("A", " A") },
+    total: lines.count,
+  }
 end
 
 def git_repo_dirty(repo)
-  if new_git_repo(repo)
-    repo.lib.ls_files(%w(-o --exclude-standard)).count > 0
-  else
-    repo.status.untracked.count > 0 ||
-      repo.status.changed.count > 0 ||
-      repo.status.added.count > 0 ||
-      repo.status.deleted.count > 0
-  end
+  git_status_counts(repo)[:total] > 0
 end
 
 ######################### Execution ######################
@@ -69,21 +79,18 @@ begin
     raise "Backup failed!"
   end
 
-  # Work around bug with cached index in git gem
-  begin
-    git_repo.lib.send(:command_lines, 'update-index', ['--refresh'])
-  rescue
-    # The update-index command can fail, no big deal
-  end
+  # Refresh the index; this can fail, no big deal
+  run_git(git_repo, "update-index", "--refresh")
 
   puts
   puts "Status:"
   if new_git_repo(git_repo)
     puts "(new repo, no status to show)"
   else
-    puts "New: #{git_repo.status.untracked.count}"
-    puts "Changed: #{git_repo.status.changed.count}"
-    puts "Deleted: #{git_repo.status.deleted.count}"
+    counts = git_status_counts(git_repo)
+    puts "New: #{counts[:untracked]}"
+    puts "Changed: #{counts[:changed]}"
+    puts "Deleted: #{counts[:deleted]}"
   end
 
   puts
@@ -105,8 +112,8 @@ begin
   puts "Backup completed!"
 
 rescue StandardError => e
-  git_repo.reset_hard
-  git_repo.clean(force: true)
+  run_git(git_repo, "reset", "--hard") unless new_git_repo(git_repo)
+  run_git(git_repo, "clean", "-fd")
   $stderr.puts e
   $stderr.puts e.backtrace.join("\n")
   $stderr.puts "Reset repo to clean state."
